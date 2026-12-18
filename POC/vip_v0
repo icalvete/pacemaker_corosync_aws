@@ -18,15 +18,15 @@ meta_data() {
 <resource-agent name="mi-recurso-personalizado">
   <version>1.0</version>
   <longdesc lang="es">
-    Recurso personalizado para mi aplicación específica
+    Recurso personalizado para mi aplicacion especifica
   </longdesc>
   <shortdesc lang="es">Mi recurso personalizado</shortdesc>
   <parameters>
     <parameter name="status_op" unique="0">
       <longdesc lang="es">
-        Operación de monitoreo personalizada
+        Operacion de monitoreo personalizada
       </longdesc>
-      <shortdesc lang="es">Operación de monitoreo</shortdesc>
+      <shortdesc lang="es">Operacion de monitoreo</shortdesc>
       <content type="string" default="monitor"/>
     </parameter>
   </parameters>

@@ -185,7 +185,7 @@ root@adam: pcs constraint location aws-fence-eva prefers eva=INFINITY
 Para resolver el problema de crear un recursos VIP (Virtual IP) en AWS se va a seguir la siguiente estrategia
 
 - Crear una [ENI](https://docs.aws.amazon.com/es_es/AWSEC2/latest/UserGuide/using-eni.html)
-- Añadirla a una de las instancias
+- Asignarla a una de las instancias
 - Apuntar la IP
 - Apuntar el id de la [ENI](https://docs.aws.amazon.com/es_es/AWSEC2/latest/UserGuide/using-eni.html)
 
@@ -228,15 +228,15 @@ meta_data() {
 <resource-agent name="mi-recurso-personalizado">
   <version>1.0</version>
   <longdesc lang="es">
-    Recurso personalizado para mi aplicación específica
+    Recurso personalizado para mi aplicacion especifica
   </longdesc>
   <shortdesc lang="es">Mi recurso personalizado</shortdesc>
   <parameters>
     <parameter name="status_op" unique="0">
       <longdesc lang="es">
-        Operación de monitoreo personalizada
+        Operacion de monitoreo personalizada
       </longdesc>
-      <shortdesc lang="es">Operación de monitoreo</shortdesc>
+      <shortdesc lang="es">Operacion de monitoreo</shortdesc>
       <content type="string" default="monitor"/>
     </parameter>
   </parameters>
