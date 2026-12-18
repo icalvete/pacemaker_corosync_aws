@@ -38,6 +38,87 @@ Based on [this AWS article](https://aws.amazon.com/blogs/apn/making-application-
 > A VPC peering connection only routes the peer VPC's CIDR. Clients in a peered
 > VPC cannot reach the overlay IP; they need a node's real IP.
 
+## Cost: keep the VIP traffic off the NAT gateway
+
+### Why it costs
+
+The overlay IP is outside the VPC CIDR, so the VPC's `local` route does not
+cover it. A subnet reaches it straight only if its route table has the `/32`
+route. Without it, the packet follows `0.0.0.0/0`:
+
+- **Private subnet:** it goes to the NAT gateway, which forwards it to the
+  active node. It works, but AWS charges NAT data processing for every byte:
+  0.045 $/GB in us-east-1, 0.048 $/GB in eu-west-1.
+- **Public subnet:** it goes to the internet gateway. With a private overlay
+  IP (RFC 1918, like 10.1.1.10) the packet is dropped, and you notice at once
+  because nothing arrives.
+
+The private case is the dangerous one: everything works and the bill grows.
+
+> [!CAUTION]
+> Take the overlay IP from a private range (RFC 1918) that is not used anywhere
+> in your network or your peerings. With an address from a public range, a
+> missing route sends the traffic **out to the internet**, to whoever owns that
+> address, through the NAT gateway or the internet gateway.
+
+### An example
+
+A cluster that collects logs, and gets about 20 GB a day from servers in
+private subnets, with the route only in the public table: about 600 GB a month
+through the NAT gateways, about 29 $ a month (about 350 $ a year) at
+0.048 $/GB. That was the cluster this guide comes from. It was half of all the
+bytes its NAT gateways processed.
+
+The fix costs nothing: routes are free.
+
+### How to spot it
+
+1. **The receiver sees the NAT's IP, not the sender's.** List the private IPs
+   of your NAT gateways and look for them among the source IPs on the active
+   node (in your service's logs, or with `ss -tn` for TCP):
+
+   ```bash
+   aws ec2 describe-nat-gateways --filter Name=state,Values=available \
+       --query 'NatGateways[].NatGatewayAddresses[0].PrivateIp' --output text
+   ```
+
+2. **Which tables lack the route.** Compare the route tables of the VPC with
+   the ones that have the `/32`:
+
+   ```bash
+   aws ec2 describe-route-tables --filters Name=vpc-id,Values=vpc-0123456789abcdef0 \
+       --query 'RouteTables[].[RouteTableId,length(Routes[?DestinationCidrBlock==`10.1.1.10/32`])]' \
+       --output text
+   ```
+
+   A table with `0` that belongs to a subnet with clients sends their traffic
+   through the NAT gateway, or loses it.
+
+3. **What it costs.** In Cost Explorer, usage type `<region>-NatGateway-Bytes`
+   (for example `EU-NatGateway-Bytes`). After the fix, the `BytesOutToDestination`
+   metric of the NAT gateways in CloudWatch should drop by roughly the traffic
+   of the VIP.
+
+### The fix
+
+Add every missing table to the resource (see section 6):
+
+```bash
+pcs resource update vip routing_table=rtb-0aaaaaaaaaaaaaaaa,rtb-0bbbbbbbbbbbbbbbb,rtb-0cccccccccccccccc
+```
+
+Pacemaker restarts the VIP (a few seconds), and the agent creates the route in
+the new tables. From then on, the source IPs on the receiver are the clients'
+real IPs.
+
+### What does not change
+
+- **Traffic between availability zones** (0.01 $/GB each way) is still paid.
+  A client in one zone and the active node in another cross zones with or
+  without the NAT gateway.
+- **The NAT gateway hours** are still paid: the private subnets still need it
+  to reach the internet.
+
 ## Tested with
 
 Ubuntu 24.04, pacemaker 2.1.6, corosync 3.1.7, pcs 0.11.7,
