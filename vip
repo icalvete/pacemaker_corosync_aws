@@ -130,13 +130,13 @@ point_route() {
         ocf_log info "route ${OCF_RESKEY_ip}/32 in ${table} replaced: now ${eni}"
         return 0
     fi
-    case "${out}" in
-        *InvalidRoute.NotFound*) ;;
-        *)
-            ocf_exit_reason "replace-route in ${table} failed: ${out}"
-            return 1
-            ;;
-    esac
+    # No route yet: AWS answers InvalidParameterValue ("There is no route
+    # defined ..."), not InvalidRoute.NotFound. Do not trust the message: ask
+    # whether the route exists, and create it only if it does not.
+    if [ "$(route_target "${table}" "${reg}")" != "None" ]; then
+        ocf_exit_reason "replace-route in ${table} failed: ${out}"
+        return 1
+    fi
     if out=$(aws --region "${reg}" ec2 create-route --route-table-id "${table}" \
             --destination-cidr-block "${OCF_RESKEY_ip}/32" \
             --network-interface-id "${eni}" 2>&1); then

@@ -16,7 +16,7 @@ done
 f="${STATE}/rt/${table}"
 case "$action" in
   replace-route)
-    [ -f "$f" ] || { echo "An error occurred (InvalidRoute.NotFound) when calling the ReplaceRoute operation" >&2; exit 254; }
+    [ -f "$f" ] || { echo "An error occurred (InvalidParameterValue) when calling the ReplaceRoute operation: There is no route defined for '${cidr:-x}' in the route table. Use CreateRoute instead." >&2; exit 254; }
     echo "$eni" >"$f" ;;
   create-route)
     [ -f "$f" ] && { echo "An error occurred (RouteAlreadyExists)" >&2; exit 254; }
