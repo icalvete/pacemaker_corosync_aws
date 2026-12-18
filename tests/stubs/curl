@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake IMDSv2: answers the token, mac, interface-id and region paths.
+for a in "$@"; do case "$a" in http*) url=$a ;; esac; done
+case "$url" in
+  */api/token) echo token ;;
+  */meta-data/mac) echo "0a:00:00:00:00:01" ;;
+  */meta-data/network/interfaces/macs/*/interface-id) cat "${STATE}/eni" ;;
+  */meta-data/placement/region) echo eu-west-1 ;;
+  *) exit 22 ;;
+esac

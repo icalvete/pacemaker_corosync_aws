@@ -1,0 +1,30 @@
+#!/bin/bash
+# Fake "aws ec2": each route table is a file ${STATE}/rt/<id> holding the ENI
+# the /32 route points at (no file = no route). ${STATE}/aws_fail makes every
+# call fail with its content.
+echo "aws $*" >>"${STATE}/calls"
+if [ -f "${STATE}/aws_fail" ]; then cat "${STATE}/aws_fail" >&2; exit 254; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region) shift 2 ;;
+    ec2) action=$2; shift 2 ;;
+    --route-table-id|--route-table-ids) table=$2; shift 2 ;;
+    --network-interface-id) eni=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+f="${STATE}/rt/${table}"
+case "$action" in
+  replace-route)
+    [ -f "$f" ] || { echo "An error occurred (InvalidRoute.NotFound) when calling the ReplaceRoute operation" >&2; exit 254; }
+    echo "$eni" >"$f" ;;
+  create-route)
+    [ -f "$f" ] && { echo "An error occurred (RouteAlreadyExists)" >&2; exit 254; }
+    echo "$eni" >"$f"; echo '{"Return": true}' ;;
+  delete-route)
+    [ -f "$f" ] || { echo "An error occurred (InvalidRoute.NotFound)" >&2; exit 254; }
+    rm -f "$f" ;;
+  describe-route-tables)
+    if [ -f "$f" ]; then cat "$f"; else echo None; fi ;;
+  *) echo "fake aws: unexpected $action" >&2; exit 1 ;;
+esac

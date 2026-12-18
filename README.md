@@ -1,34 +1,86 @@
-# CLUSTER PACEMAKER / COROSYNC EN AWS EC2
+# Pacemaker / Corosync cluster on AWS EC2
+
+A two-node Pacemaker / Corosync cluster on AWS EC2, with a virtual IP (VIP)
+that moves between nodes, also across availability zones.
+
+Based on [this AWS article](https://aws.amazon.com/blogs/apn/making-application-failover-seamless-by-failing-over-your-private-virtual-ip-across-availability-zones/).
 
 > [!IMPORTANT]
-> POC.
-> Work more than fine. But be carefull in production. 
-> There is a lot of improvements to do.
+> **Status.** A cluster built with this guide has run in production since
+> December 2024. Each section shows **what runs in production** and, where it
+> differs, **what is recommended** and why. The recommendations come from
+> reviewing that cluster in December 2026 and are **not yet applied** to it.
+> Version 2 of the `vip` agent (several route tables, `replace-route`, real
+> return codes) is tested with fakes (`tests/`), not yet on a real cluster. Be
+> careful in production.
 
-## DESCRIPCION
-Basic recipe to install a two nodes Pacemaker / Corosyc Cluster within AWS EC2 with a VIP able to move between zones
+## How it works
 
-**Based on [this article](https://aws.amazon.com/blogs/apn/making-application-failover-seamless-by-failing-over-your-private-virtual-ip-across-availability-zones/)**
+- The VIP is an **overlay IP**: an address **outside the VPC CIDR** (for
+  example 10.1.1.10 in a 10.0.0.0/16 VPC). No ENI owns it.
+- The `vip` agent points a `/32` route for it at the primary ENI of the active
+  node, in **every route table you give it**, and adds the IP to the node's
+  interface.
+- When the VIP moves, the other node runs `replace-route` in each table, so
+  traffic goes to it from then on.
+- Both nodes need **source/destination check disabled**, or EC2 drops packets
+  addressed to an IP that is not theirs.
 
-## Packages
-Cluster packages.
+> [!WARNING]
+> **Put the route in every route table of every subnet that sends traffic to
+> the VIP.** Usually that means the public table and all the private ones. If a
+> table lacks the route, its traffic to the VIP follows `0.0.0.0/0`. From a
+> private subnet that is the NAT gateway, so it still arrives, but you pay NAT
+> data processing for every byte and the receiver sees the NAT's IP instead of
+> the sender's. This is easy to miss, because everything seems to work.
+
+> [!NOTE]
+> A VPC peering connection only routes the peer VPC's CIDR. Clients in a peered
+> VPC cannot reach the overlay IP; they need a node's real IP.
+
+## Tested with
+
+Ubuntu 24.04, pacemaker 2.1.6, corosync 3.1.7, pcs 0.11.7,
+fence-agents-aws 4.12.1, AWS CLI v2.
+
+Every step below runs on **both nodes** unless it says otherwise. The examples
+use the nodes `adam` (10.0.1.10, eu-west-1a) and `eva` (10.0.2.10,
+eu-west-1b), and the VIP 10.1.1.10.
+
+## 1. Packages
+
 ```bash
-apt install pacemaker corosync pcs
+apt install pacemaker corosync pcs fence-agents-aws curl
 ```
-Package to configure STONISH on AWS EC2
+
+The AWS CLI v2, with [the official installer](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html).
+
+## 2. Network
+
+Security group between the nodes:
+- UDP 5404-5405 (corosync)
+- TCP 2224 (pcsd)
+
+Plus the ports of your service, from its clients.
+
+Disable source/destination check on both instances:
+
 ```bash
-apt install fence-agents-aws
+aws ec2 modify-instance-attribute --instance-id i-0123456789abcdef0 --no-source-dest-check
 ```
 
-## Corosync configuration
-Basic Corosyn configuration.
+The node names (`adam`, `eva`) must resolve on both nodes, through DNS or
+`/etc/hosts`.
 
-### authkey configuration
-Run **corosync-keygen** on nodo1 (The command deliver the auth file at de rigth path.)
-Copy to the node2
+## 3. Corosync
+
+### authkey
+
+Run **corosync-keygen** on one node; it writes the key in the right place.
+Copy it to the other node.
 
 > [!CAUTION]
-> Permision need to be 400
+> Permissions must be 400.
 
 ```bash
 root@adam:/etc/corosync# corosync-keygen
@@ -37,54 +89,30 @@ Gathering 2048 bits for key from /dev/urandom.
 Writing corosync key to /etc/corosync/authkey.
 ```
 
-### Corosync (cluster) configuration
+### /etc/corosync/corosync.conf
 
-```bash
-# Please read the corosync.conf.5 manual page
+```
 system {
-	# This is required to use transport=knet in an unprivileged
-	# environment, such as a container. See man page for details.
 	allow_knet_handle_fallback: yes
 }
 
 totem {
 	version: 2
-
-	# Corosync itself works without a cluster name, but DLM needs one.
-	# The cluster name is also written into the VG metadata of newly
-	# created shared LVM volume groups, if lvmlockd uses DLM locking.
-        cluster_name: cicely
-
-	# crypto_cipher and crypto_hash: Used for mutual node authentication.
-	# If you choose to enable this, then do remember to create a shared
-	# secret with "corosync-keygen".
-	# enabling crypto_cipher, requires also enabling of crypto_hash.
-	# crypto works only with knet transport
+	cluster_name: cicely
 	crypto_cipher: none
 	crypto_hash: none
-    	secauth: on
-        transport: udpu
+	secauth: on
+	transport: udpu
 	auth: off
 }
 
 logging {
-	# Log the source file and line where messages are being
-	# generated. When in doubt, leave off. Potentially useful for
-	# debugging.
 	fileline: off
-	# Log to standard error. When in doubt, set to yes. Useful when
-	# running in the foreground (when invoking "corosync -f")
 	to_stderr: yes
-	# Log to a log file. When set to "no", the "logfile" option
-	# must not be set.
 	to_logfile: yes
 	logfile: /var/log/corosync/corosync.log
-	# Log to the system log daemon. When in doubt, set to yes.
 	to_syslog: yes
-	# Log debug messages (very verbose). When in doubt, leave off.
 	debug: off
-	# Log messages with time stamps. When in doubt, set to hires (or on)
-	#timestamp: hires
 	logger_subsys {
 		subsys: QUORUM
 		debug: off
@@ -92,61 +120,78 @@ logging {
 }
 
 quorum {
-	# Enable and configure quorum subsystem (default: off)
-	# see also corosync.conf.5 and votequorum.5
 	provider: corosync_votequorum
-        expected_votes: 2
-        two_node: 1
-        wait_for_all: 1
+	expected_votes: 2
+	two_node: 1
+	wait_for_all: 1
 }
 
 nodelist {
-	# Change/uncomment/add node sections to match cluster configuration
-
 	node {
-		# Hostname of the node.
 		name: adam
-		# Cluster membership node identifier
 		nodeid: 1
-		# Address of first link
-		ring0_addr: 192.168.1.1
+		ring0_addr: 10.0.1.10
 	}
-
 	node {
-		# Hostname of the node.
 		name: eva
-		# Cluster membership node identifier
 		nodeid: 2
-		# Address of first link
-		ring0_addr: 192.168.1.2
+		ring0_addr: 10.0.2.10
 	}
 }
 ```
-> [!CAUTION]
-> Values of name attribute need to be resolved by **DNS** o **/etc/hosts** file on both nodes.
 
-## SecurityGroups configuration
-Open UDP ports:
-- 5404
-- 5405
+> [!NOTE]
+> This configuration does not encrypt the cluster traffic
+> (`crypto_cipher: none`). To encrypt it, use `transport: knet` with
+> `crypto_cipher: aes256` and `crypto_hash: sha256`.
 
-Open TCP port:
-- 2224
+Start everything and check that both nodes are online:
 
-## STONISH Mechanism configuration
-Mechanism to immediately kill a node in case of quorum discrepancies. Critical to avoid the feared "split brain".
+```bash
+systemctl enable --now corosync pacemaker pcsd
+pcs status
+```
 
-> [!IMPORTANT]
-> Fisrt singularity of this cluster on AWS EC2. STONISH between is here a sofware with access to AWS EC2 API and so is able to shotdown the instance. 
+Cluster properties, as in production (on one node):
 
-### Requisitos.
+```bash
+pcs property set stonith-enabled=true
+pcs property set no-quorum-policy=freeze
+```
 
-The package **fence-agents-aws** insttaled and aws cli insttaled and configured with this permisions for the user whose credentials are used by aws cli.
+**Recommended:** authenticate pcsd between the nodes. Without it, `pcs status`
+shows `Unable to authenticate` for both nodes, and the `pcs` commands that act
+on the whole cluster (`pcs cluster stop --all`, for example) fail. Commands on
+the local node work. Set the same password for `hacluster` on both nodes, then
+run this on one:
+
+```bash
+passwd hacluster
+pcs host auth adam eva -u hacluster
+```
+
+## 4. AWS credentials and permissions
+
+The agent and the fencing call the AWS API as root, with the default
+credential chain.
+
+### In production
+
+An IAM user with access keys, set with `aws configure` as root on both nodes
+(`/root/.aws/credentials`, region in `/root/.aws/config`), and this policy:
 
 ```json
 {
     "Version": "2012-10-17",
     "Statement": [
+        {
+            "Effect": "Allow",
+            "Action": [
+                "ec2:CreateRoute",
+                "ec2:DeleteRoute"
+            ],
+            "Resource": "arn:aws:ec2:*:*:route-table/*"
+        },
         {
             "Effect": "Allow",
             "Action": [
@@ -161,220 +206,269 @@ The package **fence-agents-aws** insttaled and aws cli insttaled and configured 
 }
 ```
 
-### Creating resources
-Creating resources
+### Recommended
 
-```bash
-root@adam: pcs stonith create aws-fence-adam fence_aws region=eu-west-1 access_key=ACCESS_KEY secret_key=SECRET_KEY plug=ID_INSTANCIA_NODE_1
-root@adam: pcs stonith create aws-fence-eva fence_aws region=eu-west-1 access_key=ACCESS_KEY secret_key=SECRET_KEY plug=ID_INSTANCIA_NODE_2
-```
-
-Creating constraints to be sure that any fence runs only on its node
-
-```bash
-root@adam: pcs constraint location aws-fence-adam prefers adam=INFINITY
-root@adam: pcs constraint location aws-fence-eva prefers eva=INFINITY
-  ```
-
-## Configuration the resource AWS VIP
-
-### Pre Steps
-
-- Be sure the nodes have [sourcedestcheck](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-resource-ec2-networkinterface.html#cfn-ec2-networkinterface-sourcedestcheck)
-
-- Add this new IAM permissions to the user whose credentials are used by aws cli
+**An instance profile** (an IAM role attached to both instances), so no keys
+live on disk or in the cluster configuration. Version 2 of the agent also
+needs `ec2:ReplaceRoute` and `ec2:DescribeRouteTables`. Policy:
 
 ```json
 {
     "Version": "2012-10-17",
     "Statement": [
         {
+            "Sid": "VipRoutes",
             "Effect": "Allow",
             "Action": [
                 "ec2:CreateRoute",
+                "ec2:ReplaceRoute",
                 "ec2:DeleteRoute"
             ],
             "Resource": "arn:aws:ec2:*:*:route-table/*"
+        },
+        {
+            "Sid": "VipDescribe",
+            "Effect": "Allow",
+            "Action": "ec2:DescribeRouteTables",
+            "Resource": "*"
+        },
+        {
+            "Sid": "Fencing",
+            "Effect": "Allow",
+            "Action": [
+                "ec2:DescribeInstances",
+                "ec2:DescribeInstanceStatus",
+                "ec2:StartInstances",
+                "ec2:StopInstances"
+            ],
+            "Resource": "*"
         }
     ]
 }
 ```
 
-> [!NOTE]
-> [awsvip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/awsvip) y [aws-vpc-move-ip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/aws-vpc-move-ip) were imposible to use. I'm not sure why.
+Better still: limit `Resource` to your route tables and your two instances.
 
+> [!IMPORTANT]
+> The fencing `reboot` action stops the instance and starts it again, so it
+> needs `ec2:StartInstances` too. Without it the node is stopped but the reboot
+> counts as failed. `ec2:TerminateInstances` is not needed: do not grant it.
 
-### Preparing the custom resource
-> [!WARNING]
-> Nexts steps need to be done on both nodes
+## 5. STONITH (fencing)
 
-Create a folder into the resources structure
+Fencing kills a node when the cluster cannot trust it. It is critical to avoid
+a split brain. On EC2, `fence_aws` does it through the EC2 API.
 
-```bash
-root@adam: mkdir /usr/lib/ocf/resource.d/cicely
-```
+### In production
 
-Create a file named **vip** on **usr/lib/ocf/resource.d/cicely**
-
-```
-#!/bin/bash
-
-# Script de recurso personalizado para Pacemaker
-
-TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 3600")
-MAC=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/network/interfaces/macs/ | head -n 1 | tr -d '/')
-ENI=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/network/interfaces/macs/${MAC}/interface-id)
-
-: ${OCF_ROOT=/usr/lib/ocf}
-: ${OCF_FUNCTIONS_DIR=${OCF_ROOT}/lib/heartbeat}
-. ${OCF_FUNCTIONS_DIR}/ocf-shellfuncs
-
-OCF_RESKEY_ip_default=""
-OCF_RESKEY_routing_table_default=""
-OCF_RESKEY_interface_default="ens5"
-
-: ${OCF_RESKEY_ip=${OCF_RESKEY_ip_default}}
-: ${OCF_RESKEY_routing_table=${OCF_RESKEY_routing_table_default}}
-: ${OCF_RESKEY_interface=${OCF_RESKEY_interface_default}}
-
-meta_data() {
-    cat <<END
-<?xml version="1.0"?>
-<!DOCTYPE resource-agent SYSTEM "ra-api-1.dtd">
-<resource-agent name="mi-recurso-personalizado">
-  <version>1.0</version>
-  <longdesc lang="en">
-  Resource Agent to move IP addresses within a VPC of the Amazon Webservices EC2
-  by changing an detach / attach an ENI
-
-  Credentials needs to be setup by running "aws configure", or by using AWS Policies.
-
-  See https://aws.amazon.com/cli/ for more information about awscli.
-  </longdesc>
-  <shortdesc lang="en">Move IP within a VPC of the AWS EC2</shortdesc>
-  <parameters>
-    <parameter name="ip" required="1">
-      <longdesc lang="en">VPC private IP address</longdesc>
-      <shortdesc lang="en">VPC private IP</shortdesc>
-      <content type="string" default="${OCF_RESKEY_ip_default}" />
-    </parameter>
-    <parameter name="routing_table" required="1">
-      <longdesc lang="en">Name of the routing table(s), where the route for the IP address should be changed. If declaring multiple routing tables they should be separated by comma. Example: rtb-XXXXXXXX,rtb-YYYYYYYYY</longdesc>
-      <shortdesc lang="en">routing table name(s)</shortdesc>
-      <content type="string" default="${OCF_RESKEY_routing_table_default}" />
-    </parameter>
-    <parameter name="interface" required="0">
-      <longdesc lang="en">Name of the network interface, i.e. eth0</longdesc>
-      <shortdesc lang="en">network interface name</shortdesc>
-      <content type="string" default="${OCF_RESKEY_interface_default}" />
-    </parameter>
-  </parameters>
-  <actions>
-    <action name="start" timeout="20s"/>
-    <action name="stop" timeout="20s"/>
-    <action name="monitor" timeout="20s" interval="10s"/>
-    <action name="meta-data" timeout="5s"/>
-  </actions>
-</resource-agent>
-END
-}
-
-start() {
-        # Deleting route
-        aws ec2 delete-route \
-        --route-table-id ${OCF_RESKEY_routing_table} \
-        --destination-cidr-block ${OCF_RESKEY_ip}/32
-
-        sleep 3
-
-        # Creating route
-        aws ec2 create-route \
-        --route-table-id ${OCF_RESKEY_routing_table} \
-        --destination-cidr-block ${OCF_RESKEY_ip}/32 \
-        --network-interface-id ${ENI}
-
-        sleep 3
-
-        ip addr add ${OCF_RESKEY_ip}/32 dev $OCF_RESKEY_interface
-
-        sleep 3
-
-        if [ $? -eq 0 ]; then
-                return $OCF_SUCCESS
-        else
-                return $OCF_ERR_GENERIC
-        fi
-}
-
-stop() {
-        # Deleting route
-        aws ec2 delete-route \
-        --route-table-id ${OCF_RESKEY_routing_table} \
-        --destination-cidr-block ${OCF_RESKEY_ip}/32
-
-        sleep 3
-
-        ip addr del ${OCF_RESKEY_ip}/32 dev $OCF_RESKEY_interface
-
-        sleep 3
-
-        if [ $? -eq 0 ]; then
-                return $OCF_SUCCESS
-        else
-                return $OCF_ERR_GENERIC
-        fi
-}
-
-monitor() {
-        # Super simple way to monitor de VIP
-         ip addr show | grep $OCF_RESKEY_ip
-
-        if [ $? -eq 0 ]; then
-                return $OCF_SUCCESS
-        else
-                return $OCF_NOT_RUNNING
-        fi
-}
-
-case $__OCF_ACTION in
-    meta-data)
-        meta_data
-        exit $OCF_SUCCESS
-        ;;
-    start)
-        start
-        exit $?
-        ;;
-    stop)
-        stop
-        exit $?
-        ;;
-    monitor)
-        monitor
-        exit $?
-        ;;
-    *)
-        echo "Uso: $0 {start|stop|monitor|meta-data}"
-        exit $OCF_ERR_UNIMPLEMENTED
-        ;;
-esac
-```
-
-Give execution permisions to the file
+One device per node, with `plug=` and access keys, each one kept on its own
+node:
 
 ```bash
-root@adam: chmod 775 /usr/lib/ocf/resource.d/cicely/vip
+pcs stonith create aws-fence-adam fence_aws region=eu-west-1 access_key=ACCESS_KEY secret_key=SECRET_KEY plug=i-0123456789abcdef0
+pcs stonith create aws-fence-eva fence_aws region=eu-west-1 access_key=ACCESS_KEY secret_key=SECRET_KEY plug=i-0fedcba9876543210
+pcs constraint location aws-fence-adam prefers adam=INFINITY
+pcs constraint location aws-fence-eva prefers eva=INFINITY
 ```
 
-### Creating the final resource
+> [!CAUTION]
+> **This does not fence anything.** On the production cluster, both nodes give:
+>
+> ```
+> # stonith_admin --list adam
+> 0 fence devices found
+> ```
+>
+> Pacemaker does not know which node a device can fence. With only `plug=`, it
+> asks the device for its targets (`stonith_admin --list-targets aws-fence-adam`).
+> `fence_aws` answers with EC2 instance ids, never with the node names, so no
+> device matches any node. The only time the cluster had to fence (a node
+> rebooted by itself), it failed:
+> `reboot of adam failed: origin=eva`.
+>
+> Two more problems with this setup:
+> - The keys are in the cluster configuration, readable by anyone who can run
+>   `pcs stonith config`.
+> - A `reboot` stops the instance and starts it again. Without
+>   `ec2:StartInstances` in the policy, the node stays stopped and the reboot
+>   counts as failed.
+
+### Recommended
+
+One device for both nodes, with the map from node name to instance id, and an
+instance profile instead of keys (run on one node):
 
 ```bash
-root@adam: spcs resource create vip ocf:cicely:vip ip=10.1.1.10 routing_table=rtb-00000000000000
-
+pcs stonith create aws-fence fence_aws region=eu-west-1 \
+    pcmk_host_map="adam:i-0123456789abcdef0;eva:i-0fedcba9876543210" \
+    power_timeout=240 pcmk_reboot_timeout=480 pcmk_reboot_retries=4
 ```
 
-# TODO (Ordered by priority)
-- Improve logs
-- Improve error management
-- Improve the monitor system.
-- [Don't repeat yourself (DRY)](https://en.wikipedia.org/wiki/Don%27t_repeat_yourself) or **duplication is evil**
+Without an instance profile, add `access_key=` and `secret_key=`.
+
+To fix a cluster built the old way, create the new device first and check it.
+Only then delete the old devices: `pcs stonith delete aws-fence-adam` and
+`pcs stonith delete aws-fence-eva`. Their location constraints go with them.
+
+Check that the cluster has a device for each node. This only reads, it fences
+nothing:
+
+```bash
+stonith_admin --list adam
+stonith_admin --list eva
+```
+
+Each one must answer `aws-fence` and `1 fence devices found`.
+
+> [!CAUTION]
+> Until you have fenced a node on purpose, in a maintenance window, there is no
+> proof that fencing works: `pcs stonith fence eva`.
+
+## 6. The vip agent
+
+Install `vip` from this repo in `/usr/lib/ocf/resource.d/cicely/vip` on both
+nodes:
+
+```bash
+mkdir -p /usr/lib/ocf/resource.d/cicely
+install -o root -g root -m 0755 vip /usr/lib/ocf/resource.d/cicely/vip
+```
+
+> [!CAUTION]
+> Pacemaker runs the agent as root. It must not be writable by anyone else.
+> In production it was copied by hand and one node ended up with mode 777:
+> any local user could change a script that root runs.
+
+### In production
+
+Version 1 of the agent, with one route table (the public one), and the VIP
+pinned to `adam`:
+
+```bash
+pcs resource create vip ocf:cicely:vip ip=10.1.1.10 routing_table=rtb-0aaaaaaaaaaaaaaaa \
+    op monitor interval=10s timeout=20s op start timeout=20s op stop timeout=20s
+pcs constraint location vip prefers adam=INFINITY
+```
+
+With `prefers adam=INFINITY` and no stickiness, the VIP goes back to `adam`
+every time `adam` comes back. So each stop of `adam` cuts the VIP twice: once
+when it leaves, once when it returns.
+
+With only the public route table, the private subnets reach the VIP through
+their NAT gateway (see the warning in "How it works").
+
+### Recommended
+
+Version 2 of the agent, with **every** route table that must reach the VIP,
+longer timeouts (one API call per table), and stickiness instead of a pinned
+node:
+
+```bash
+pcs resource create vip ocf:cicely:vip ip=10.1.1.10 \
+    routing_table=rtb-0aaaaaaaaaaaaaaaa,rtb-0bbbbbbbbbbbbbbbb,rtb-0cccccccccccccccc \
+    op monitor interval=10s timeout=20s op start timeout=60s op stop timeout=60s
+pcs resource defaults update resource-stickiness=100
+```
+
+The stickiness keeps the VIP where it is when the other node comes back.
+
+To move an existing cluster to this, on one node:
+
+```bash
+pcs constraint remove location-vip-adam-INFINITY
+pcs resource defaults update resource-stickiness=100
+pcs resource update vip routing_table=rtb-0aaaaaaaaaaaaaaaa,rtb-0bbbbbbbbbbbbbbbb,rtb-0cccccccccccccccc \
+    op start timeout=60s op stop timeout=60s
+```
+
+Install version 2 of the agent on both nodes first. Version 1 cannot handle
+more than one table. `pcs constraint --full` shows the id of the location
+constraint.
+
+Parameters: `ip`, `routing_table` (comma separated), `interface` (default
+`ens5`), `region` (default: the instance's region).
+
+To change the route tables later, run `pcs resource update vip routing_table=...`.
+Pacemaker restarts the resource, so the VIP is cut for a few seconds.
+
+## 7. needrestart
+
+On Ubuntu, unattended-upgrades updates libraries and needrestart restarts the
+services that use them. That includes `pacemaker.service`: the VIP moves to the
+other node and, without stickiness, back again. It happens in the morning
+window of `apt-daily-upgrade.timer`.
+
+In production this was not set. In three months the VIP moved away and back on
+14 different days, always between 06:00 and 06:45 UTC. The syslog shows the
+cause: an unattended upgrade of a library, and four seconds later
+`Stopping pacemaker.service`.
+
+Keep needrestart away from the cluster services, and restart them by hand in a
+window:
+
+```bash
+cat > /etc/needrestart/conf.d/50-pacemaker.conf <<'EOF'
+# Never restart the cluster services automatically: it moves the VIP.
+$nrconf{override_rc}{qr(^pacemaker)} = 0;
+$nrconf{override_rc}{qr(^corosync)} = 0;
+$nrconf{override_rc}{qr(^pcsd)} = 0;
+EOF
+```
+
+## 8. Day to day
+
+Move the VIP by hand, and give back control to the cluster:
+
+```bash
+pcs resource move vip eva
+pcs resource clear vip
+```
+
+Reboot a node without fencing it: put it in standby first, so its resources
+leave cleanly:
+
+```bash
+pcs node standby adam
+systemctl reboot
+# when it is back
+pcs node unstandby adam
+```
+
+Where the VIP points in each table:
+
+```bash
+aws ec2 describe-route-tables \
+    --filters Name=route.destination-cidr-block,Values=10.1.1.10/32 \
+    --query 'RouteTables[].[RouteTableId,Routes[?DestinationCidrBlock==`10.1.1.10/32`].NetworkInterfaceId|[0]]' \
+    --output text
+```
+
+All the tables must show the ENI of the node that holds the VIP.
+
+## Tests
+
+```bash
+./tests/test_vip.sh
+```
+
+They run the agent with fake `aws`, `curl` and `ip`. No AWS, root or cluster
+needed.
+
+## Limits
+
+- The monitor only checks that the IP is on the local interface, not that the
+  routes point at this node. If someone changes a route by hand, the cluster
+  does not notice.
+- Stop never fails because of the AWS API: it removes the local IP and leaves
+  the routes. A stop that fails makes Pacemaker fence the node, and the next
+  start on the other node replaces the routes anyway.
+- [awsvip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/awsvip)
+  and [aws-vpc-move-ip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/aws-vpc-move-ip)
+  (in Ubuntu's `resource-agents-extra`) did not work when this was set up, in
+  2024. They have not been tried again.
+
+## POC
+
+`POC/` keeps the first attempts, which moved an ENI from one instance to the
+other: `POC/vip_v0` and `POC/vip_eni`. They are slower (attaching an ENI takes
+seconds) and are not used.

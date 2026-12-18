@@ -1,0 +1,12 @@
+#!/bin/bash
+# Fake "ip": local addresses kept in ${STATE}/addrs, one "ip/prefix" per line.
+touch "${STATE}/addrs"
+case "$*" in
+  "-o -4 addr show dev "*)
+    while read -r a; do echo "2: ens5    inet ${a} scope global ens5\\       valid_lft forever"; done <"${STATE}/addrs" ;;
+  "link show dev ens5") echo "2: ens5: <UP>" ;;
+  "link show dev "*) exit 1 ;;
+  "addr add "*) echo "$3" >>"${STATE}/addrs" ;;
+  "addr del "*) grep -vxF "$3" "${STATE}/addrs" >"${STATE}/addrs.new"; mv "${STATE}/addrs.new" "${STATE}/addrs" ;;
+  *) echo "fake ip: unexpected: $*" >&2; exit 1 ;;
+esac
