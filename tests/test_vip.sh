@@ -49,6 +49,10 @@ if command -v xmllint >/dev/null 2>&1; then
     echo "${out}" | xmllint --noout - 2>/dev/null
     check "meta-data is well-formed XML" $? 0
 fi
+# <version> is the OCF standard version (pcs only accepts 1.0 or 1.1); the
+# agent's own version goes in the version attribute of <resource-agent>.
+echo "${out}" | grep -qE '^  <version>1\.[01]</version>$'
+check "meta-data declares OCF 1.0 or 1.1" $? 0
 
 # validate-all
 setup

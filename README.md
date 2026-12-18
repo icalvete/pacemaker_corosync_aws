@@ -111,6 +111,17 @@ Pacemaker restarts the VIP (a few seconds), and the agent creates the route in
 the new tables. From then on, the source IPs on the receiver are the clients'
 real IPs.
 
+> [!WARNING]
+> **UDP clients may stay on the NAT gateway.** AWS keeps a UDP flow (same
+> source and destination IP and port) on the path it started on. Adding a more
+> specific route does not move it; only removing the route it uses does. A
+> sender like syslog-ng keeps the same source port for ever, so its flow never
+> ends by itself. After adding the routes, check the receiver for packets from
+> the NAT gateways' IPs and restart the sender on each client that still uses
+> them (`systemctl restart syslog-ng`): it opens a new port, and the new flow
+> follows the current route. TCP clients are not affected, as long as they
+> reconnect.
+
 ### What does not change
 
 - **Traffic between availability zones** (0.01 $/GB each way) is still paid.
@@ -496,6 +507,24 @@ $nrconf{override_rc}{qr(^pcsd)} = 0;
 EOF
 ```
 
+Upgrading the cluster packages themselves restarts them too. Keep them out of
+unattended-upgrades, and upgrade them by hand, in a window, one node at a time:
+
+```bash
+cat > /etc/apt/apt.conf.d/51unattended-upgrades-cluster <<'EOF'
+// Cluster packages are upgraded by hand, in a window, one node at a time.
+Unattended-Upgrade::Package-Blacklist {
+    "^(pacemaker|corosync|pcs|crmsh)";
+    "^lib(cib|crm|lrmd|pe-|stonithd|pacemaker|corosync|cfg|cmap|cpg|quorum|votequorum|knet|nozzle|qb)";
+    "^(fence-agents|resource-agents)";
+};
+EOF
+apt-config dump | grep -A5 Package-Blacklist
+```
+
+Check that the expressions match what you have installed, and nothing else:
+`dpkg-query -W -f '${Package}\n' | grep -E '<expression>'`.
+
 ## 8. Day to day
 
 Move the VIP by hand, and give back control to the cluster:
@@ -504,6 +533,13 @@ Move the VIP by hand, and give back control to the cluster:
 pcs resource move vip eva
 pcs resource clear vip
 ```
+
+A move is not free. Stop removes the routes and start creates them again, one
+AWS call after another: in production that left a gap of 6 to 8 seconds, and
+UDP traffic sent in that gap is lost. During the gap, clients in private
+subnets fall back to `0.0.0.0/0` and their UDP flows stay on the NAT gateway
+afterwards (see the warning in "The fix"): check the receiver and restart
+those senders after every move.
 
 Reboot a node without fencing it: put it in standby first, so its resources
 leave cleanly:
@@ -543,6 +579,14 @@ needed.
 - Stop never fails because of the AWS API: it removes the local IP and leaves
   the routes. A stop that fails makes Pacemaker fence the node, and the next
   start on the other node replaces the routes anyway.
+- A move leaves a gap of a few seconds with no route (see section 8).
+- AWS says "no route" to `replace-route` with `InvalidParameterValue`
+  ("Use CreateRoute instead"), not with `InvalidRoute.NotFound`. The agent
+  does not match the text: when replace-route fails, it reads the table and
+  creates the route only if there is none.
+- `<version>` in the meta-data is the OCF standard version, and pcs only
+  accepts 1.0 or 1.1. The agent's own version goes in the `version` attribute
+  of `<resource-agent>`.
 - [awsvip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/awsvip)
   and [aws-vpc-move-ip](https://github.com/ClusterLabs/resource-agents/blob/main/heartbeat/aws-vpc-move-ip)
   (in Ubuntu's `resource-agents-extra`) did not work when this was set up, in
